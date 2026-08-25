@@ -9,16 +9,14 @@ EXPECTED_KEYS = {
     "schema_version",
     "controller_repository",
     "approved_controller_sha",
+    "approved_controller_ref",
     "approved_quality_run_id",
     "architecture_baseline",
     "target_repository",
-    "state_repository",
-    "state_branch",
     "reviewer_provider",
     "reviewer_model",
     "adjudicator_provider",
     "adjudicator_model",
-    "policy_path",
 }
 
 FIXED_VALUES = {
@@ -26,13 +24,10 @@ FIXED_VALUES = {
     "controller_repository": "smpfm4-2/aegis-ai-review-controller",
     "architecture_baseline": "5bed8ce8d3948e1cfff67054df454b1cadb3d3eb",
     "target_repository": "smpfm4/AEGIS-Personal-Digital-Health-Twin",
-    "state_repository": "smpfm4-2/aegis-ai-review-controller",
-    "state_branch": "aegis-runtime-state",
     "reviewer_provider": "kryxai",
     "reviewer_model": "claude-sonnet-4-6",
     "adjudicator_provider": "kryxai",
     "adjudicator_model": "claude-sonnet-4-6",
-    "policy_path": "policies/policy-v1.json",
 }
 
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -47,8 +42,7 @@ def validate(path: Path) -> None:
     if not isinstance(payload, dict):
         raise ValueError("approval manifest must be a JSON object")
 
-    keys = set(payload)
-    if keys != EXPECTED_KEYS:
+    if set(payload) != EXPECTED_KEYS:
         raise ValueError("approval manifest keys do not match the frozen gate schema")
 
     for key, expected in FIXED_VALUES.items():
@@ -58,6 +52,10 @@ def validate(path: Path) -> None:
     sha = payload.get("approved_controller_sha")
     if not isinstance(sha, str) or SHA_RE.fullmatch(sha) is None:
         raise ValueError("approved_controller_sha must be exactly 40 lowercase hex characters")
+
+    expected_ref = f"gate-approved/{sha}"
+    if payload.get("approved_controller_ref") != expected_ref:
+        raise ValueError("approved_controller_ref must be derived from approved_controller_sha")
 
     run_id = payload.get("approved_quality_run_id")
     if not isinstance(run_id, int) or isinstance(run_id, bool) or run_id <= 0:

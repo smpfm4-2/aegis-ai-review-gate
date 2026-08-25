@@ -24,9 +24,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  review:
+  dispatch:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     environment: review-runtime
     steps:
       - name: Require protected main and explicit mutation confirmation
@@ -64,29 +64,33 @@ jobs:
           mapping = {
               "controller_repository": data["controller_repository"],
               "controller_sha": data["approved_controller_sha"],
+              "controller_ref": data["approved_controller_ref"],
               "quality_run_id": data["approved_quality_run_id"],
               "architecture_baseline": data["architecture_baseline"],
               "target_repository": data["target_repository"],
-              "state_repository": data["state_repository"],
-              "state_branch": data["state_branch"],
               "reviewer_provider": data["reviewer_provider"],
               "reviewer_model": data["reviewer_model"],
               "adjudicator_provider": data["adjudicator_provider"],
               "adjudicator_model": data["adjudicator_model"],
-              "policy_path": data["policy_path"],
           }
           for key, value in mapping.items():
               print(f"{key}={value}")
           PY
 
-      - name: Verify approved private-controller CI provenance
+      - name: Verify approved private-controller ref, CI and architecture
         env:
-          GH_TOKEN: ${{ secrets.AEGIS_ACCOUNT_B_STATE_TOKEN }}
+          GH_TOKEN: ${{ secrets.AEGIS_CONTROLLER_DISPATCH_TOKEN }}
           CONTROLLER_REPOSITORY: ${{ steps.approval.outputs.controller_repository }}
           CONTROLLER_SHA: ${{ steps.approval.outputs.controller_sha }}
+          CONTROLLER_REF: ${{ steps.approval.outputs.controller_ref }}
           QUALITY_RUN_ID: ${{ steps.approval.outputs.quality_run_id }}
+          EXPECTED_ARCHITECTURE_BASELINE: ${{ steps.approval.outputs.architecture_baseline }}
         run: |
           set -euo pipefail
+
+          ref_sha="$(gh api "/repos/$CONTROLLER_REPOSITORY/git/ref/heads/$CONTROLLER_REF" --jq '.object.sha')"
+          test "$ref_sha" = "$CONTROLLER_SHA" || { echo "Gate refused: approved controller ref moved" >&2; exit 2; }
+
           run_sha="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.head_sha')"
           run_name="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.name')"
           run_status="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.status')"
@@ -98,46 +102,17 @@ jobs:
           test "$run_conclusion" = "success" || { echo "Gate refused: approved quality run is not successful" >&2; exit 2; }
           test "$run_path" = ".github/workflows/main.yml" || { echo "Gate refused: approved quality workflow path mismatch" >&2; exit 2; }
 
-      - name: Checkout exact approved private controller
-        uses: actions/checkout@v4
-        with:
-          repository: smpfm4-2/aegis-ai-review-controller
-          ref: ${{ steps.approval.outputs.controller_sha }}
-          token: ${{ secrets.AEGIS_ACCOUNT_B_STATE_TOKEN }}
-          path: controller
-          persist-credentials: false
+          manifest_b64="$(gh api "/repos/$CONTROLLER_REPOSITORY/contents/architecture/architecture-manifest.json?ref=$CONTROLLER_SHA" --jq '.content' | tr -d '\n')"
+          manifest_json="$(printf '%s' "$manifest_b64" | base64 --decode)"
+          printf '%s' "$manifest_json" | jq -e --arg baseline "$EXPECTED_ARCHITECTURE_BASELINE" \
+            '.baseline_commit == $baseline and .verdict == "FROZEN_WITH_CORRECTIONS"' >/dev/null \
+            || { echo "Gate refused: frozen architecture evidence mismatch" >&2; exit 2; }
 
-      - name: Verify exact controller and frozen architecture baseline
+      - name: Dispatch exact approved private workflow
         env:
-          EXPECTED_CONTROLLER_SHA: ${{ steps.approval.outputs.controller_sha }}
-          EXPECTED_ARCHITECTURE_BASELINE: ${{ steps.approval.outputs.architecture_baseline }}
-        run: |
-          python - <<'PY'
-          import json
-          import os
-          import subprocess
-          from pathlib import Path
-
-          actual = subprocess.check_output(
-              ["git", "-C", "controller", "rev-parse", "HEAD"], text=True
-          ).strip()
-          if actual != os.environ["EXPECTED_CONTROLLER_SHA"]:
-              raise SystemExit("Gate refused: checked-out controller SHA mismatch")
-          manifest = json.loads(
-              Path("controller/architecture/architecture-manifest.json").read_text(encoding="utf-8")
-          )
-          if manifest.get("baseline_commit") != os.environ["EXPECTED_ARCHITECTURE_BASELINE"]:
-              raise SystemExit("Gate refused: frozen architecture baseline mismatch")
-          if manifest.get("verdict") != "FROZEN_WITH_CORRECTIONS":
-              raise SystemExit("Gate refused: frozen architecture verdict mismatch")
-          PY
-
-      - name: Install exact approved controller
-        run: python -m pip install -e ./controller
-
-      - name: Run exact pinned review
-        working-directory: controller
-        env:
+          GH_TOKEN: ${{ secrets.AEGIS_CONTROLLER_DISPATCH_TOKEN }}
+          CONTROLLER_REPOSITORY: ${{ steps.approval.outputs.controller_repository }}
+          CONTROLLER_REF: ${{ steps.approval.outputs.controller_ref }}
           TARGET_REPOSITORY: ${{ steps.approval.outputs.target_repository }}
           TARGET_PR: ${{ inputs.pull_request_number }}
           TARGET_HEAD: ${{ inputs.expected_head_sha }}
@@ -145,25 +120,20 @@ jobs:
           REVIEWER_MODEL: ${{ steps.approval.outputs.reviewer_model }}
           ADJUDICATOR_PROVIDER: ${{ steps.approval.outputs.adjudicator_provider }}
           ADJUDICATOR_MODEL: ${{ steps.approval.outputs.adjudicator_model }}
-          STATE_REPOSITORY: ${{ steps.approval.outputs.state_repository }}
-          STATE_BRANCH: ${{ steps.approval.outputs.state_branch }}
-          POLICY_PATH: ${{ steps.approval.outputs.policy_path }}
-          AEGIS_ACCOUNT_A_GITHUB_TOKEN: ${{ secrets.AEGIS_ACCOUNT_A_GITHUB_TOKEN }}
-          AEGIS_ACCOUNT_B_STATE_TOKEN: ${{ secrets.AEGIS_ACCOUNT_B_STATE_TOKEN }}
-          AEGIS_RUNTIME_STATE_KEY_B64: ${{ secrets.AEGIS_RUNTIME_STATE_KEY_B64 }}
-          KRYXAI_API_KEY: ${{ secrets.KRYXAI_API_KEY }}
         run: |
-          python -m aegis_activation.cli \
-            --repository "$TARGET_REPOSITORY" \
-            --pull-request-number "$TARGET_PR" \
-            --expected-head-sha "$TARGET_HEAD" \
-            --allowlist "$TARGET_REPOSITORY" \
-            --reviewer-providers "$REVIEWER_PROVIDER" \
-            --openai-model "" \
-            --anthropic-model "" \
-            --kryxai-model "$REVIEWER_MODEL" \
-            --adjudicator-provider "$ADJUDICATOR_PROVIDER" \
-            --adjudicator-model "$ADJUDICATOR_MODEL" \
-            --state-repository "$STATE_REPOSITORY" \
-            --state-branch "$STATE_BRANCH" \
-            --policy-path "$POLICY_PATH"
+          set -euo pipefail
+          gh workflow run bv1-sandbox-review.yml \
+            --repo "$CONTROLLER_REPOSITORY" \
+            --ref "$CONTROLLER_REF" \
+            -f repository="$TARGET_REPOSITORY" \
+            -f pull_request_number="$TARGET_PR" \
+            -f expected_head_sha="$TARGET_HEAD" \
+            -f allowlist="$TARGET_REPOSITORY" \
+            -f reviewer_providers="$REVIEWER_PROVIDER" \
+            -f openai_model="" \
+            -f anthropic_model="" \
+            -f kryxai_model="$REVIEWER_MODEL" \
+            -f adjudicator_provider="$ADJUDICATOR_PROVIDER" \
+            -f adjudicator_model="$ADJUDICATOR_MODEL" \
+            -f confirmation="SUBMIT-SANDBOX-REVIEW"
+          echo "Gate dispatch accepted for the exact approved controller ref."
