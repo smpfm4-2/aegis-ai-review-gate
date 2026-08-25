@@ -1,0 +1,169 @@
+name: AEGIS gated sandbox review
+
+on:
+  workflow_dispatch:
+    inputs:
+      pull_request_number:
+        description: Exact Account A pull request number
+        required: true
+        type: string
+      expected_head_sha:
+        description: Exact 40-character lowercase PR head SHA
+        required: true
+        type: string
+      confirmation:
+        description: Type SUBMIT-SANDBOX-REVIEW to permit the final GitHub review mutation
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aegis-gated-review-${{ inputs.pull_request_number }}-${{ inputs.expected_head_sha }}
+  cancel-in-progress: false
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: review-runtime
+    steps:
+      - name: Require protected main and explicit mutation confirmation
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+          TARGET_PR: ${{ inputs.pull_request_number }}
+          TARGET_HEAD: ${{ inputs.expected_head_sha }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF_NAME" = "main" || { echo "Gate refused: workflow must run from main" >&2; exit 2; }
+          test "$CONFIRMATION" = "SUBMIT-SANDBOX-REVIEW" || { echo "Gate refused: explicit sandbox submission confirmation is missing" >&2; exit 2; }
+          [[ "$TARGET_PR" =~ ^[1-9][0-9]*$ ]] || { echo "Gate refused: pull request number is invalid" >&2; exit 2; }
+          [[ "$TARGET_HEAD" =~ ^[0-9a-f]{40}$ ]] || { echo "Gate refused: expected head SHA is invalid" >&2; exit 2; }
+
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Validate frozen approval manifest
+        run: python scripts/validate_approval.py approved-controller.json
+
+      - name: Load approved non-sensitive metadata
+        id: approval
+        shell: bash
+        run: |
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          import json
+          from pathlib import Path
+
+          data = json.loads(Path("approved-controller.json").read_text(encoding="utf-8"))
+          mapping = {
+              "controller_repository": data["controller_repository"],
+              "controller_sha": data["approved_controller_sha"],
+              "quality_run_id": data["approved_quality_run_id"],
+              "architecture_baseline": data["architecture_baseline"],
+              "target_repository": data["target_repository"],
+              "state_repository": data["state_repository"],
+              "state_branch": data["state_branch"],
+              "reviewer_provider": data["reviewer_provider"],
+              "reviewer_model": data["reviewer_model"],
+              "adjudicator_provider": data["adjudicator_provider"],
+              "adjudicator_model": data["adjudicator_model"],
+              "policy_path": data["policy_path"],
+          }
+          for key, value in mapping.items():
+              print(f"{key}={value}")
+          PY
+
+      - name: Verify approved private-controller CI provenance
+        env:
+          GH_TOKEN: ${{ secrets.AEGIS_ACCOUNT_B_STATE_TOKEN }}
+          CONTROLLER_REPOSITORY: ${{ steps.approval.outputs.controller_repository }}
+          CONTROLLER_SHA: ${{ steps.approval.outputs.controller_sha }}
+          QUALITY_RUN_ID: ${{ steps.approval.outputs.quality_run_id }}
+        run: |
+          set -euo pipefail
+          run_sha="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.head_sha')"
+          run_name="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.name')"
+          run_status="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.status')"
+          run_conclusion="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.conclusion')"
+          run_path="$(gh api "/repos/$CONTROLLER_REPOSITORY/actions/runs/$QUALITY_RUN_ID" --jq '.path')"
+          test "$run_sha" = "$CONTROLLER_SHA" || { echo "Gate refused: approved quality run SHA mismatch" >&2; exit 2; }
+          test "$run_name" = "quality" || { echo "Gate refused: approved quality workflow identity mismatch" >&2; exit 2; }
+          test "$run_status" = "completed" || { echo "Gate refused: approved quality run is not completed" >&2; exit 2; }
+          test "$run_conclusion" = "success" || { echo "Gate refused: approved quality run is not successful" >&2; exit 2; }
+          test "$run_path" = ".github/workflows/main.yml" || { echo "Gate refused: approved quality workflow path mismatch" >&2; exit 2; }
+
+      - name: Checkout exact approved private controller
+        uses: actions/checkout@v4
+        with:
+          repository: smpfm4-2/aegis-ai-review-controller
+          ref: ${{ steps.approval.outputs.controller_sha }}
+          token: ${{ secrets.AEGIS_ACCOUNT_B_STATE_TOKEN }}
+          path: controller
+          persist-credentials: false
+
+      - name: Verify exact controller and frozen architecture baseline
+        env:
+          EXPECTED_CONTROLLER_SHA: ${{ steps.approval.outputs.controller_sha }}
+          EXPECTED_ARCHITECTURE_BASELINE: ${{ steps.approval.outputs.architecture_baseline }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import subprocess
+          from pathlib import Path
+
+          actual = subprocess.check_output(
+              ["git", "-C", "controller", "rev-parse", "HEAD"], text=True
+          ).strip()
+          if actual != os.environ["EXPECTED_CONTROLLER_SHA"]:
+              raise SystemExit("Gate refused: checked-out controller SHA mismatch")
+          manifest = json.loads(
+              Path("controller/architecture/architecture-manifest.json").read_text(encoding="utf-8")
+          )
+          if manifest.get("baseline_commit") != os.environ["EXPECTED_ARCHITECTURE_BASELINE"]:
+              raise SystemExit("Gate refused: frozen architecture baseline mismatch")
+          if manifest.get("verdict") != "FROZEN_WITH_CORRECTIONS":
+              raise SystemExit("Gate refused: frozen architecture verdict mismatch")
+          PY
+
+      - name: Install exact approved controller
+        run: python -m pip install -e ./controller
+
+      - name: Run exact pinned review
+        working-directory: controller
+        env:
+          TARGET_REPOSITORY: ${{ steps.approval.outputs.target_repository }}
+          TARGET_PR: ${{ inputs.pull_request_number }}
+          TARGET_HEAD: ${{ inputs.expected_head_sha }}
+          REVIEWER_PROVIDER: ${{ steps.approval.outputs.reviewer_provider }}
+          REVIEWER_MODEL: ${{ steps.approval.outputs.reviewer_model }}
+          ADJUDICATOR_PROVIDER: ${{ steps.approval.outputs.adjudicator_provider }}
+          ADJUDICATOR_MODEL: ${{ steps.approval.outputs.adjudicator_model }}
+          STATE_REPOSITORY: ${{ steps.approval.outputs.state_repository }}
+          STATE_BRANCH: ${{ steps.approval.outputs.state_branch }}
+          POLICY_PATH: ${{ steps.approval.outputs.policy_path }}
+          AEGIS_ACCOUNT_A_GITHUB_TOKEN: ${{ secrets.AEGIS_ACCOUNT_A_GITHUB_TOKEN }}
+          AEGIS_ACCOUNT_B_STATE_TOKEN: ${{ secrets.AEGIS_ACCOUNT_B_STATE_TOKEN }}
+          AEGIS_RUNTIME_STATE_KEY_B64: ${{ secrets.AEGIS_RUNTIME_STATE_KEY_B64 }}
+          KRYXAI_API_KEY: ${{ secrets.KRYXAI_API_KEY }}
+        run: |
+          python -m aegis_activation.cli \
+            --repository "$TARGET_REPOSITORY" \
+            --pull-request-number "$TARGET_PR" \
+            --expected-head-sha "$TARGET_HEAD" \
+            --allowlist "$TARGET_REPOSITORY" \
+            --reviewer-providers "$REVIEWER_PROVIDER" \
+            --openai-model "" \
+            --anthropic-model "" \
+            --kryxai-model "$REVIEWER_MODEL" \
+            --adjudicator-provider "$ADJUDICATOR_PROVIDER" \
+            --adjudicator-model "$ADJUDICATOR_MODEL" \
+            --state-repository "$STATE_REPOSITORY" \
+            --state-branch "$STATE_BRANCH" \
+            --policy-path "$POLICY_PATH"

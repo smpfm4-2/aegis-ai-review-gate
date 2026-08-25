@@ -1,0 +1,42 @@
+name: gate-policy
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  gate-policy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Enforce owner-only promotion PR
+        env:
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+        run: |
+          set -euo pipefail
+          test "$PR_AUTHOR" = "smpfm4-2" || { echo "gate-policy: PR author is not authorized" >&2; exit 1; }
+          test "$HEAD_REPOSITORY" = "smpfm4-2/aegis-ai-review-gate" || { echo "gate-policy: fork PRs are not promotable" >&2; exit 1; }
+          test "$BASE_REF" = "main" || { echo "gate-policy: promotion must target main" >&2; exit 1; }
+          case "$HEAD_REF" in
+            promote/*) ;;
+            *) echo "gate-policy: promotion branch must use promote/*" >&2; exit 1 ;;
+          esac
+
+      - name: Allow only approval manifest changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          mapfile -t files < <(gh api --paginate "/repos/$REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" --jq '.[].filename')
+          if [ "${#files[@]}" -ne 1 ] || [ "${files[0]}" != "approved-controller.json" ]; then
+            echo "gate-policy: promotion PR may change only approved-controller.json" >&2
+            exit 1
+          fi

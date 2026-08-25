@@ -1,0 +1,15 @@
+{
+  "schema_version": "1.0.0",
+  "controller_repository": "smpfm4-2/aegis-ai-review-controller",
+  "approved_controller_sha": "335669049db60b4c30ad61a3f9432273e99d6e12",
+  "approved_quality_run_id": 32822607893,
+  "architecture_baseline": "5bed8ce8d3948e1cfff67054df454b1cadb3d3eb",
+  "target_repository": "smpfm4/AEGIS-Personal-Digital-Health-Twin",
+  "state_repository": "smpfm4-2/aegis-ai-review-controller",
+  "state_branch": "aegis-runtime-state",
+  "reviewer_provider": "kryxai",
+  "reviewer_model": "claude-sonnet-4-6",
+  "adjudicator_provider": "kryxai",
+  "adjudicator_model": "claude-sonnet-4-6",
+  "policy_path": "policies/policy-v1.json"
+}
